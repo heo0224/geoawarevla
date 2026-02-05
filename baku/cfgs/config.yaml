@@ -6,7 +6,7 @@ defaults:
   - override hydra/launcher: submitit_local
 
 # Root Dir
-root_dir: /l/users/ali.abouzeid/BAKU/
+root_dir: /home/hyeongjun/project/ffnvs_vla/baselines/BAKU
 
 # misc
 seed: 2
@@ -46,6 +46,10 @@ expert_dataset: ${dataloader.bc_dataset}
 # Load weights
 load_bc: false
 bc_weight: null
+
+# Resume training from checkpoint
+resume: false
+resume_checkpoint: null  # Path to checkpoint file (e.g., /path/to/snapshot/100000.pt)
 
 hydra:
   run:

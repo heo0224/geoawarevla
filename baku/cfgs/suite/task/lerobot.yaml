@@ -1,0 +1,7 @@
+suite: lerobot
+tasks:
+  - "pick the lemon and place it in the bowl"
+  - "pick the banana and place it on the plate"
+  - "put the red tulip to the green mug"
+  - "stack the bowls"
+  - "put the green tape on the wooden rack"

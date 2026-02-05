@@ -11,8 +11,8 @@ from libero.libero.envs import OffScreenRenderEnv
 
 from sentence_transformers import SentenceTransformer
 
-DATASET_PATH = Path("/l/users/ali.abouzeid/LIBERO/libero/libero/../datasets")
-BENCHMARKS = ["libero_goal"]
+DATASET_PATH = Path("/home/hyeongjun/dataset/libero-all")
+BENCHMARKS = ["libero_10"]
 SAVE_DATA_PATH = Path("../../expert_demos/libero")
 img_size = (128, 128)
 

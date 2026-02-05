@@ -69,9 +69,15 @@ class WorkspaceIL:
         self.env, self.task_descriptions = hydra.utils.call(self.cfg.suite.task_make_fn)
 
         # create agent
-        self.agent = make_agent(
-            self.env[0].observation_spec(), self.env[0].action_spec(), cfg
-        )
+        if self.env is not None:
+            # Use environment specs
+            obs_spec = self.env[0].observation_spec()
+            action_spec = self.env[0].action_spec()
+        else:
+            # Training-only mode: derive specs from dataset
+            obs_spec = self._get_obs_spec_from_dataset()
+            action_spec = self._get_action_spec_from_dataset()
+        self.agent = make_agent(obs_spec, action_spec, cfg)
 
         self.envs_till_idx = self.expert_replay_loader.dataset.envs_till_idx
 
@@ -93,6 +99,57 @@ class WorkspaceIL:
         self.video_recorder = VideoRecorder(
             self.work_dir if self.cfg.save_video else None
         )
+
+    def _get_obs_spec_from_dataset(self):
+        """Derive observation spec from dataset for training-only mode."""
+        from collections import namedtuple
+        Spec = namedtuple('Spec', ['shape', 'dtype'])
+
+        dataset = self.expert_replay_loader.dataset
+        sample = next(iter(dataset))
+
+        obs_spec = {}
+        for key in self.cfg.suite.pixel_keys:
+            if key in sample:
+                # Sample shape is (history_len, C, H, W) after augmentation
+                shape = tuple(sample[key].shape[1:])  # Remove history dimension, convert to tuple
+                obs_spec[key] = Spec(shape=shape, dtype=np.float32)
+
+        if self.cfg.use_proprio and self.cfg.suite.proprio_key in sample:
+            shape = tuple(sample[self.cfg.suite.proprio_key].shape[-1:])
+            obs_spec[self.cfg.suite.proprio_key] = Spec(shape=shape, dtype=np.float32)
+
+        # Feature key (use max_state_dim if available, else derive from proprio)
+        if hasattr(dataset, '_max_state_dim'):
+            obs_spec[self.cfg.suite.feature_key] = Spec(
+                shape=(dataset._max_state_dim,), dtype=np.float32
+            )
+        else:
+            obs_spec[self.cfg.suite.feature_key] = Spec(
+                shape=obs_spec.get(self.cfg.suite.proprio_key, Spec((8,), np.float32)).shape,
+                dtype=np.float32
+            )
+
+        return obs_spec
+
+    def _get_action_spec_from_dataset(self):
+        """Derive action spec from dataset for training-only mode."""
+        from collections import namedtuple
+        Spec = namedtuple('Spec', ['shape', 'dtype'])
+
+        dataset = self.expert_replay_loader.dataset
+        sample = next(iter(dataset))
+
+        # Actions shape: (history_len, num_queries, action_dim) or (history_len, action_dim)
+        action_shape = sample['actions'].shape
+        if len(action_shape) == 3:
+            # Temporal aggregation: (history_len, num_queries, action_dim)
+            action_dim = action_shape[-1]
+        else:
+            # No temporal aggregation: (history_len, action_dim)
+            action_dim = action_shape[-1]
+
+        return Spec(shape=(action_dim,), dtype=np.float32)
 
     @property
     def global_step(self):
@@ -240,6 +297,30 @@ class WorkspaceIL:
             agent_payload["vqvae"] = payload
         self.agent.load_snapshot(agent_payload, eval=False)
 
+    def resume_from_checkpoint(self, checkpoint_path):
+        """Resume training from a saved checkpoint."""
+        checkpoint_path = Path(checkpoint_path)
+        if not checkpoint_path.exists():
+            raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+
+        print(f"Resuming from checkpoint: {checkpoint_path}")
+        with checkpoint_path.open("rb") as f:
+            payload = torch.load(f, weights_only=False)
+
+        # Restore workspace state
+        self.timer = payload["timer"]
+        self._global_step = payload["_global_step"]
+        self._global_episode = payload["_global_episode"]
+
+        # Restore agent state
+        agent_payload = {}
+        for k, v in payload.items():
+            if k not in ["timer", "_global_step", "_global_episode", "stats"]:
+                agent_payload[k] = v
+        self.agent.load_snapshot(agent_payload, eval=False)
+
+        print(f"Resumed from step {self._global_step}")
+
 
 @hydra.main(config_path="cfgs", config_name="config")
 def main(cfg):
@@ -257,6 +338,12 @@ def main(cfg):
         print(f"loading bc weight: {bc_snapshot}")
         snapshots["bc"] = bc_snapshot
         workspace.load_snapshot(snapshots)
+
+    # Resume from checkpoint
+    if cfg.resume:
+        if cfg.resume_checkpoint is None:
+            raise ValueError("resume_checkpoint must be specified when resume=true")
+        workspace.resume_from_checkpoint(cfg.resume_checkpoint)
 
     workspace.train()
 
