@@ -100,6 +100,8 @@ class BAKUPolicy(BasePolicy):
         num_queries: int = 10,
         max_episode_len: int = 600,
         debug_dir: Optional[str] = None,
+        action_rot_rad_to_deg: bool = False,
+        action_rot_indices: Optional[list] = None,
     ):
         """
         Initialize BAKU policy.
@@ -118,30 +120,46 @@ class BAKUPolicy(BasePolicy):
             debug_dir: Directory to save debug visualizations (None = disabled)
         """
         self.device = torch.device(device)
-        self.num_queries = num_queries
-        self.max_episode_len = max_episode_len
 
-        # Load config if provided
-        self.cfg = self._load_config(config_path) if config_path else None
+        # Load config: try hydra config from checkpoint dir first, then explicit config_path
+        checkpoint_dir = Path(checkpoint_path).parent.parent  # snapshot/ -> experiment_dir/
+        self.cfg = self._load_hydra_config(checkpoint_dir)
+        if self.cfg is None and config_path is not None:
+            self.cfg = self._load_config(config_path)
 
         # Determine suite and resolve defaults
         self.suite_name = self._detect_suite()
         suite_defaults = SUITE_DEFAULTS.get(self.suite_name, SUITE_DEFAULTS["libero"])
 
-        # Resolve img_size: CLI arg → config task_make_fn.height → suite default
+        # Auto-detect settings from hydra config, with CLI overrides
+        self.num_queries = num_queries if num_queries != 10 else self._get_root_config_value("num_queries", 10)
+        self.max_episode_len = max_episode_len
+
+        # Resolve img_size: CLI arg → hydra dataloader.bc_dataset.img_size → config height → suite default
         if img_size is not None:
             self.img_size = img_size
         else:
+            hydra_img_size = self._get_root_config_value("dataloader.bc_dataset.img_size")
             cfg_height = self._get_config_value("task_make_fn.height")
-            self.img_size = cfg_height if cfg_height is not None else suite_defaults["img_size"]
+            self.img_size = hydra_img_size or cfg_height or suite_defaults["img_size"]
 
         # Resolve proprio_dim and action_dim
         self.proprio_dim = proprio_dim if proprio_dim is not None else suite_defaults["proprio_dim"]
         self.action_dim = action_dim if action_dim is not None else suite_defaults["action_dim"]
 
+        # Auto-detect action rotation settings from hydra config, with CLI overrides
+        hydra_rot_deg_to_rad = self._get_root_config_value("dataloader.bc_dataset.action_rot_deg_to_rad", False)
+        hydra_rot_indices = self._get_root_config_value("dataloader.bc_dataset.action_rot_indices")
+        if not action_rot_rad_to_deg and hydra_rot_deg_to_rad:
+            action_rot_rad_to_deg = True
+            logger.info("Auto-detected action_rot_deg_to_rad=true from training config")
+        if action_rot_indices is None and hydra_rot_indices is not None:
+            action_rot_indices = list(hydra_rot_indices) if not isinstance(hydra_rot_indices, list) else hydra_rot_indices
+
         logger.info(f"Initializing BAKU policy on device: {device}")
         logger.info(f"Suite: {self.suite_name}, Image size: {self.img_size}, "
-                     f"Proprio dim: {self.proprio_dim}, Action dim: {self.action_dim}")
+                     f"Proprio dim: {self.proprio_dim}, Action dim: {self.action_dim}, "
+                     f"Num queries: {self.num_queries}")
 
         # Initialize sentence transformer for language embedding
         logger.info("Loading sentence transformer...")
@@ -170,6 +188,12 @@ class BAKUPolicy(BasePolicy):
 
         # Set to eval mode
         self.agent.train(False)
+
+        # Action rotation conversion (rad→deg if model was trained with deg→rad)
+        self._action_rot_rad_to_deg = action_rot_rad_to_deg
+        self._action_rot_indices = action_rot_indices or []
+        if self._action_rot_rad_to_deg:
+            logger.info(f"Action rotation rad→deg enabled for indices: {self._action_rot_indices}")
 
         # Episode state tracking
         self._current_step = 0
@@ -225,6 +249,45 @@ class BAKUPolicy(BasePolicy):
         with open(actions_path, "w") as f:
             json.dump(self._debug_actions, f, indent=2)
         logger.info(f"Saved {len(self._debug_actions)} actions to {actions_path}")
+
+    def _load_hydra_config(self, experiment_dir: Path) -> Optional[Dict]:
+        """
+        Load training config from .hydra/config.yaml in the experiment directory.
+        This contains all resolved training settings (suite, dataloader, agent, etc.).
+        """
+        hydra_config_path = experiment_dir / ".hydra" / "config.yaml"
+        if not hydra_config_path.exists():
+            logger.info(f"No hydra config found at {hydra_config_path}")
+            return None
+
+        logger.info(f"Loading hydra training config from: {hydra_config_path}")
+        cfg = OmegaConf.load(hydra_config_path)
+        # Resolve interpolations where possible, skip unresolvable ones
+        try:
+            OmegaConf.resolve(cfg)
+        except Exception:
+            pass
+        return cfg
+
+    def _get_root_config_value(self, dotted_key: str, default=None):
+        """Get a value from the root config using dotted key path (e.g. 'dataloader.bc_dataset.img_size')."""
+        if self.cfg is None:
+            return default
+        parts = dotted_key.split(".")
+        current = self.cfg
+        for part in parts:
+            if isinstance(current, (dict,)) or OmegaConf.is_config(current):
+                try:
+                    current = current.get(part)
+                except Exception:
+                    return default
+                if current is None:
+                    return default
+            else:
+                return default
+        if isinstance(current, str) and current == "???":
+            return default
+        return current
 
     def _load_config(self, config_path: str) -> Dict:
         """
@@ -512,6 +575,11 @@ class BAKUPolicy(BasePolicy):
         action = np.array(action, dtype=np.float32)
         if action.ndim == 1:
             action = action.reshape(1, -1)
+
+        # Convert rotation dims from radians back to degrees and wrap to [-180, 180]
+        if self._action_rot_rad_to_deg and len(self._action_rot_indices) > 0:
+            deg = np.rad2deg(action[:, self._action_rot_indices])
+            action[:, self._action_rot_indices] = (deg + 180) % 360 - 180
 
         # Debug: save images and actions
         if self._debug_dir:
@@ -812,6 +880,18 @@ def parse_args():
         action="store_true",
         help="Output raw action chunk (num_queries, action_dim) instead of temporally aggregated single action"
     )
+    parser.add_argument(
+        "--action-rot-rad-to-deg",
+        action="store_true",
+        help="Convert rotation action dims from radians to degrees (use if trained with action_rot_deg_to_rad=true)"
+    )
+    parser.add_argument(
+        "--action-rot-indices",
+        type=int,
+        nargs="+",
+        default=[3, 4, 5],
+        help="Action indices that are rotation dims (default: 3 4 5)"
+    )
     return parser.parse_args()
 
 
@@ -865,6 +945,8 @@ def main():
         num_queries=args.num_queries,
         max_episode_len=args.max_episode_len,
         debug_dir=args.debug_dir,
+        action_rot_rad_to_deg=args.action_rot_rad_to_deg,
+        action_rot_indices=args.action_rot_indices,
     )
 
     # Set raw action chunk mode
