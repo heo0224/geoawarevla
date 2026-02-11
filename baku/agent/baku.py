@@ -320,6 +320,7 @@ class BCAgent:
 
         # action chunking params
         self.temporal_agg = temporal_agg
+        self.use_raw_action_chunk = False
         self.max_episode_len = max_episode_len
         self.num_queries = num_queries if self.temporal_agg else 1
 
@@ -388,10 +389,11 @@ class BCAgent:
                     )
                 self.repr_dim = 512
             elif self.encoder_type == "vggt":
-                dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
-                
-                # Initialize the model
-                self.vggt = VGGT.from_pretrained("facebook/VGGT-1B").to(device)
+                self.vggt_dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
+
+                # Initialize the model in half precision (frozen, no gradients needed)
+                self.vggt = VGGT.from_pretrained("facebook/VGGT-1B").to(device).to(self.vggt_dtype)
+                self.vggt.eval()
                 
                 # More efficient projection using pooled features
                 # Input: pooled VGGT features (2048 -> 512)
@@ -682,9 +684,9 @@ class BCAgent:
                 # print(f"pixels shape before vggt: {pixels.shape}")
 
                 with torch.no_grad():
-                    vggt_features_list, ps_idx = self.vggt.aggregator(pixels)
-                    
-                
+                    vggt_features_list, ps_idx = self.vggt.aggregator(pixels.to(self.vggt_dtype))
+                    vggt_features_list = [f.float() for f in vggt_features_list]
+
                 pixels = self.encoder(vggt_features_list)
                 
 
@@ -799,18 +801,25 @@ class BCAgent:
 
         if self.temporal_agg:
             action = action.view(-1, self.num_queries, self._act_dim)
-            self.all_time_actions[[step], step : step + self.num_queries] = action[-1:]
-            actions_for_curr_step = self.all_time_actions[:, step]
-            actions_populated = torch.all(actions_for_curr_step != 0, axis=1)
-            actions_for_curr_step = actions_for_curr_step[actions_populated]
-            k = 0.01
-            exp_weights = np.exp(-k * np.arange(len(actions_for_curr_step)))
-            exp_weights = exp_weights / exp_weights.sum()
-            exp_weights = torch.from_numpy(exp_weights).to(self.device).unsqueeze(dim=1)
-            action = (actions_for_curr_step * exp_weights).sum(dim=0, keepdim=True)
-            if norm_stats is not None:
-                return post_process(action.cpu().numpy()[0])
-            return action.cpu().numpy()[0]
+            if self.use_raw_action_chunk:
+                # Return full action chunk: (num_queries, action_dim)
+                action = action[-1]
+                if norm_stats is not None:
+                    return post_process(action.cpu().numpy())
+                return action.cpu().numpy()
+            else:
+                self.all_time_actions[[step], step : step + self.num_queries] = action[-1:]
+                actions_for_curr_step = self.all_time_actions[:, step]
+                actions_populated = torch.all(actions_for_curr_step != 0, axis=1)
+                actions_for_curr_step = actions_for_curr_step[actions_populated]
+                k = 0.01
+                exp_weights = np.exp(-k * np.arange(len(actions_for_curr_step)))
+                exp_weights = exp_weights / exp_weights.sum()
+                exp_weights = torch.from_numpy(exp_weights).to(self.device).unsqueeze(dim=1)
+                action = (actions_for_curr_step * exp_weights).sum(dim=0, keepdim=True)
+                if norm_stats is not None:
+                    return post_process(action.cpu().numpy()[0])
+                return action.cpu().numpy()[0]
         else:
             if norm_stats is not None:
                 return post_process(action.cpu().numpy()[0, -1])
@@ -858,9 +867,9 @@ class BCAgent:
                 B, num_keys, C, H, W = pixels.shape
 
                 with torch.no_grad():
-                    vggt_features_list, ps_idx = self.vggt.aggregator(pixels)
-                    # vggt_features_list: list of [B * num_keys, ...]
-                    # ps_idx: whatever is needed for projector
+                    vggt_features_list, ps_idx = self.vggt.aggregator(pixels.to(self.vggt_dtype))
+                    # Cast features back to fp32 for trainable projector
+                    vggt_features_list = [f.float() for f in vggt_features_list]
 
                 # Project to repr_dim and add sequence dimension
                 if self.train_encoder:

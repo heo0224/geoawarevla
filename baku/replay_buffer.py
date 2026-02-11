@@ -13,7 +13,7 @@ def make_expert_replay_loader(iterable, batch_size):
     loader = torch.utils.data.DataLoader(
         iterable,
         batch_size=batch_size,
-        num_workers=2,
+        num_workers=8,
         pin_memory=True,
         worker_init_fn=_worker_init_fn,
     )

@@ -8,7 +8,6 @@ from PIL import Image
 
 import cv2
 import torch
-import torchvision.transforms as transforms
 from torch.utils.data import IterableDataset
 from sentence_transformers import SentenceTransformer
 
@@ -37,6 +36,9 @@ class BCDataset(IterableDataset):
         pixel_keys,
         intermediate_goal_step=50,
         store_actions=True,
+        action_rot_deg_to_rad=False,
+        action_rot_indices=None,
+        norm_clip_percentile=None,
     ):
         """
         LeRobot dataset loader for BAKU.
@@ -55,6 +57,10 @@ class BCDataset(IterableDataset):
             pixel_keys: List of pixel keys to use (e.g., ["pixels", "pixels_egocentric"])
             intermediate_goal_step: Steps ahead for intermediate goal prompt
             store_actions: Whether to store all actions
+            action_rot_deg_to_rad: Whether to convert rotation action dims from degrees to radians
+            action_rot_indices: List of action indices that are rotation dims (e.g., [3, 4, 5])
+            norm_clip_percentile: If set, use percentile-based clipping for normalization stats
+                                  (e.g., 1.0 clips to 1st-99th percentile)
         """
         print(f"Loading LeRobot dataset from {path}")
         self._path = Path(path)
@@ -65,6 +71,9 @@ class BCDataset(IterableDataset):
         self._img_size = img_size
         self._intermediate_goal_step = intermediate_goal_step
         self._pixel_keys = pixel_keys
+        self._action_rot_deg_to_rad = action_rot_deg_to_rad
+        self._action_rot_indices = action_rot_indices or []
+        self._norm_clip_percentile = norm_clip_percentile
 
         # Map from BAKU pixel keys to LeRobot column names
         self._pixel_key_mapping = {
@@ -102,11 +111,10 @@ class BCDataset(IterableDataset):
         # Compute statistics
         self._compute_statistics()
 
-        # Augmentation
-        self.aug = transforms.Compose([
-            transforms.ToPILImage(),
-            transforms.ToTensor(),
-        ])
+        # Augmentation (direct numpy->tensor, avoids expensive PIL round-trip)
+        self.aug = lambda img: torch.from_numpy(
+            img.transpose(2, 0, 1).copy()
+        ).float() / 255.0
 
         # Samples from envs
         self.envs_till_idx = len(self._episodes)
@@ -224,6 +232,10 @@ class BCDataset(IterableDataset):
         # Process actions
         actions = np.stack(df["actions"].values).astype(np.float32)
 
+        # Convert rotation dims from degrees to radians
+        if self._action_rot_deg_to_rad and len(self._action_rot_indices) > 0:
+            actions[:, self._action_rot_indices] = np.deg2rad(actions[:, self._action_rot_indices])
+
         # Get task embedding
         task_emb = self._task_embeddings[task_idx]
 
@@ -252,7 +264,12 @@ class BCDataset(IterableDataset):
         }
 
     def _compute_statistics(self):
-        """Compute normalization statistics."""
+        """Compute normalization statistics.
+
+        If norm_clip_percentile is set, uses percentile-based clipping
+        (e.g., 1.0 → 1st-99th percentile) instead of absolute min/max.
+        Actions are also clipped to the computed range.
+        """
         all_actions = []
         all_proprio = []
 
@@ -265,16 +282,42 @@ class BCDataset(IterableDataset):
             all_actions = np.concatenate(all_actions, axis=0)
             all_proprio = np.concatenate(all_proprio, axis=0)
 
+            p = self._norm_clip_percentile
+            if p is not None and p > 0:
+                action_min = np.percentile(all_actions, p, axis=0).astype(np.float32)
+                action_max = np.percentile(all_actions, 100 - p, axis=0).astype(np.float32)
+                proprio_min = np.percentile(all_proprio, p, axis=0).astype(np.float32)
+                proprio_max = np.percentile(all_proprio, 100 - p, axis=0).astype(np.float32)
+                print(f"Using {p}-{100-p} percentile clipping for normalization")
+            else:
+                action_min = np.min(all_actions, axis=0)
+                action_max = np.max(all_actions, axis=0)
+                proprio_min = np.min(all_proprio, axis=0)
+                proprio_max = np.max(all_proprio, axis=0)
+
             self.stats = {
                 "actions": {
-                    "min": np.min(all_actions, axis=0),
-                    "max": np.max(all_actions, axis=0),
+                    "min": action_min,
+                    "max": action_max,
                 },
                 "proprioceptive": {
-                    "min": np.min(all_proprio, axis=0),
-                    "max": np.max(all_proprio, axis=0),
+                    "min": proprio_min,
+                    "max": proprio_max,
                 },
             }
+
+            # Clip episode actions/proprio to the computed range
+            if p is not None and p > 0:
+                for task_eps in self._episodes.values():
+                    for ep in task_eps:
+                        ep["action"] = np.clip(ep["action"], action_min, action_max)
+                        ep["observation"]["proprioceptive"] = np.clip(
+                            ep["observation"]["proprioceptive"], proprio_min, proprio_max
+                        )
+
+            print(f"Action stats min: {self.stats['actions']['min']}")
+            print(f"Action stats max: {self.stats['actions']['max']}")
+            print(f"Action stats range: {self.stats['actions']['max'] - self.stats['actions']['min']}")
         else:
             self.stats = {
                 "actions": {"min": 0, "max": 1},
@@ -282,10 +325,16 @@ class BCDataset(IterableDataset):
             }
 
         self.preprocess = {
-            "actions": lambda x: (x - self.stats["actions"]["min"])
+            "actions": lambda x: np.clip(
+                (x - self.stats["actions"]["min"])
                 / (self.stats["actions"]["max"] - self.stats["actions"]["min"] + 1e-5),
-            "proprioceptive": lambda x: (x - self.stats["proprioceptive"]["min"])
+                0.0, 1.0,
+            ),
+            "proprioceptive": lambda x: np.clip(
+                (x - self.stats["proprioceptive"]["min"])
                 / (self.stats["proprioceptive"]["max"] - self.stats["proprioceptive"]["min"] + 1e-5),
+                0.0, 1.0,
+            ),
         }
 
     def _sample_episode(self, env_idx=None):

@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
 """
 WebSocket Policy Server for BAKU model.
-Compatible with OpenPI's LIBERO client.
+Compatible with OpenPI's LIBERO client. Supports both LIBERO and LeRobot configs.
 
 Usage:
-    python serve_policy.py --checkpoint /path/to/checkpoint.pt --port 8000
+    python serve_policy.py --checkpoint /path/to/checkpoint.pt --config /path/to/config.yaml --port 8000
 
-Example:
+Examples:
+    # LIBERO
     python serve_policy.py \
-        --checkpoint exp_local/libero_vggt_train/0119_190638_vggt_libero_10_vqbet_seed_2/snapshot/100000.pt \
-        --port 8000 \
-        --device cuda
+        --checkpoint exp_local/libero_vggt_train/snapshot/100000.pt \
+        --config cfgs/suite/libero_swap.yaml \
+        --port 8000
+
+    # LeRobot
+    python serve_policy.py \
+        --checkpoint exp_local/lerobot_train/snapshot/100000.pt \
+        --config cfgs/suite/lerobot.yaml \
+        --port 8000
 """
 
 import argparse
@@ -30,6 +37,7 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 import numpy as np
 import torch
 import cv2
+from omegaconf import OmegaConf
 from sentence_transformers import SentenceTransformer
 
 # Add baku path for imports
@@ -67,6 +75,11 @@ import websockets.frames
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+SUITE_DEFAULTS = {
+    "libero": {"img_size": 128, "proprio_dim": 9, "action_dim": 7},
+    "lerobot": {"img_size": 252, "proprio_dim": 8, "action_dim": 7},
+}
+
 
 class BAKUPolicy(BasePolicy):
     """
@@ -77,30 +90,58 @@ class BAKUPolicy(BasePolicy):
     def __init__(
         self,
         checkpoint_path: str,
+        config_path: Optional[str] = None,
         vqvae_path: Optional[str] = None,
+        stats_path: Optional[str] = None,
         device: str = "cuda",
-        img_size: int = 126,
+        img_size: Optional[int] = None,
+        proprio_dim: Optional[int] = None,
+        action_dim: Optional[int] = None,
         num_queries: int = 10,
         max_episode_len: int = 600,
+        debug_dir: Optional[str] = None,
     ):
         """
         Initialize BAKU policy.
 
         Args:
             checkpoint_path: Path to main checkpoint (.pt file)
+            config_path: Path to config file (.yaml) for loading model settings
             vqvae_path: Path to VQ-VAE checkpoint (auto-detected if None)
+            stats_path: Path to normalization stats JSON file (fallback if not in checkpoint)
             device: Device to run model on (cuda/cpu)
-            img_size: Image size for model input (default 126)
+            img_size: Image size for model input (None = auto-detect from config/suite)
+            proprio_dim: Proprioceptive state dimension (None = auto-detect from suite)
+            action_dim: Action dimension (None = auto-detect from suite)
             num_queries: Number of action queries (default 10)
-            max_episode_len: Maximum episode length (default 600, covers libero_10's max 520)
+            max_episode_len: Maximum episode length (default 600)
+            debug_dir: Directory to save debug visualizations (None = disabled)
         """
         self.device = torch.device(device)
-        self.img_size = img_size
         self.num_queries = num_queries
         self.max_episode_len = max_episode_len
 
+        # Load config if provided
+        self.cfg = self._load_config(config_path) if config_path else None
+
+        # Determine suite and resolve defaults
+        self.suite_name = self._detect_suite()
+        suite_defaults = SUITE_DEFAULTS.get(self.suite_name, SUITE_DEFAULTS["libero"])
+
+        # Resolve img_size: CLI arg → config task_make_fn.height → suite default
+        if img_size is not None:
+            self.img_size = img_size
+        else:
+            cfg_height = self._get_config_value("task_make_fn.height")
+            self.img_size = cfg_height if cfg_height is not None else suite_defaults["img_size"]
+
+        # Resolve proprio_dim and action_dim
+        self.proprio_dim = proprio_dim if proprio_dim is not None else suite_defaults["proprio_dim"]
+        self.action_dim = action_dim if action_dim is not None else suite_defaults["action_dim"]
+
         logger.info(f"Initializing BAKU policy on device: {device}")
-        logger.info(f"Image size: {img_size}, Num queries: {num_queries}")
+        logger.info(f"Suite: {self.suite_name}, Image size: {self.img_size}, "
+                     f"Proprio dim: {self.proprio_dim}, Action dim: {self.action_dim}")
 
         # Initialize sentence transformer for language embedding
         logger.info("Loading sentence transformer...")
@@ -110,9 +151,22 @@ class BAKUPolicy(BasePolicy):
         logger.info("Building BAKU agent...")
         self.agent = self._build_agent()
 
-        # Load checkpoint
+        # Load checkpoint (also loads stats if available)
+        self._stats = None
         logger.info(f"Loading checkpoint from: {checkpoint_path}")
         self._load_checkpoint(checkpoint_path, vqvae_path)
+
+        # Load stats from file if not found in checkpoint
+        if self._stats is None and stats_path is not None:
+            self._load_stats_from_file(stats_path)
+
+        # Error if no stats available
+        if self._stats is None:
+            raise RuntimeError(
+                "Normalization stats not found in checkpoint and no --stats file provided. "
+                "Stats are required for correct action denormalization. "
+                "Provide a stats JSON file via --stats or use a checkpoint that includes stats."
+            )
 
         # Set to eval mode
         self.agent.train(False)
@@ -122,59 +176,195 @@ class BAKUPolicy(BasePolicy):
         self._current_prompt = None
         self._prompt_embedding = None
 
-        # Normalization stats (hardcoded for LIBERO as in read_data/libero.py)
-        self._stats = {
-            "actions": {"min": 0, "max": 1},
-            "proprioceptive": {"min": 0, "max": 1},
-        }
+        # Debug logging
+        self._debug_dir = Path(debug_dir) if debug_dir else None
+        self._episode_count = 0
+        self._episode_debug_dir = None
+        if self._debug_dir:
+            self._debug_dir.mkdir(parents=True, exist_ok=True)
+            self._init_episode_debug_dir()
+            logger.info(f"Debug logging enabled: {self._debug_dir}")
 
         logger.info("BAKU policy initialized successfully!")
 
+    def _init_episode_debug_dir(self):
+        """Create a new episode directory for debug output."""
+        self._episode_debug_dir = self._debug_dir / f"episode_{self._episode_count:04d}"
+        self._episode_debug_dir.mkdir(parents=True, exist_ok=True)
+        (self._episode_debug_dir / "images").mkdir(exist_ok=True)
+        self._debug_actions = []
+
+    def _save_debug_step(self, obs: Dict[str, Any], action: np.ndarray):
+        """Save images and action for the current step."""
+        if self._episode_debug_dir is None:
+            return
+        step = self._current_step - 1  # called after step increment
+
+        # Save raw incoming images (before preprocessing)
+        for img_key, filename in [("observation/image", "cam"), ("observation/wrist_image", "wrist")]:
+            if img_key in obs:
+                img = obs[img_key]
+                if isinstance(img, list):
+                    img = np.array(img, dtype=np.uint8)
+                if isinstance(img, np.ndarray) and img.ndim == 3:
+                    # Save as BGR for cv2 (input is RGB)
+                    cv2.imwrite(
+                        str(self._episode_debug_dir / "images" / f"{filename}_{step:04d}.png"),
+                        cv2.cvtColor(img, cv2.COLOR_RGB2BGR),
+                    )
+
+        # Accumulate actions
+        self._debug_actions.append(action.flatten().tolist())
+
+    def _save_debug_actions(self):
+        """Save accumulated actions to a JSON file at episode end."""
+        if self._episode_debug_dir is None or not self._debug_actions:
+            return
+        import json
+        actions_path = self._episode_debug_dir / "actions.json"
+        with open(actions_path, "w") as f:
+            json.dump(self._debug_actions, f, indent=2)
+        logger.info(f"Saved {len(self._debug_actions)} actions to {actions_path}")
+
+    def _load_config(self, config_path: str) -> Dict:
+        """
+        Load configuration from YAML file.
+        Supports both suite configs (e.g., libero_swap.yaml, lerobot.yaml) and full configs.
+        """
+        config_path = Path(config_path)
+        if not config_path.exists():
+            raise FileNotFoundError(f"Config file not found: {config_path}")
+
+        logger.info(f"Loading config from: {config_path}")
+        cfg = OmegaConf.load(config_path)
+
+        # If this is a suite config (has 'pixel_keys' directly), wrap it
+        if "pixel_keys" in cfg:
+            return {"suite": cfg}
+        else:
+            return cfg
+
+    def _detect_suite(self) -> str:
+        """Detect suite type from config."""
+        if self.cfg is None:
+            return "libero"
+        suite_cfg = self.cfg.get("suite", self.cfg)
+        if isinstance(suite_cfg, dict) or OmegaConf.is_config(suite_cfg):
+            suite_name = suite_cfg.get("suite", "libero")
+        else:
+            suite_name = str(suite_cfg)
+        logger.info(f"Detected suite: {suite_name}")
+        return suite_name
+
+    def _get_config_value(self, dotted_key: str):
+        """Get a value from the suite config using dotted key path (e.g. 'task_make_fn.height')."""
+        if self.cfg is None:
+            return None
+        suite_cfg = self.cfg.get("suite", self.cfg)
+        if not (isinstance(suite_cfg, dict) or OmegaConf.is_config(suite_cfg)):
+            return None
+        parts = dotted_key.split(".")
+        current = suite_cfg
+        for part in parts:
+            if isinstance(current, (dict,)) or OmegaConf.is_config(current):
+                current = current.get(part)
+                if current is None:
+                    return None
+            else:
+                return None
+        # Return None for unresolved OmegaConf values (???)
+        if isinstance(current, str) and current == "???":
+            return None
+        return current
+
+    def _load_stats_from_file(self, stats_path: str):
+        """Load normalization stats from a JSON file."""
+        import json
+        stats_path = Path(stats_path)
+        if not stats_path.exists():
+            raise FileNotFoundError(f"Stats file not found: {stats_path}")
+        logger.info(f"Loading normalization stats from: {stats_path}")
+        with open(stats_path, "r") as f:
+            stats = json.load(f)
+        # Convert lists to numpy arrays
+        for key in ["actions", "proprioceptive"]:
+            if key in stats:
+                for stat_key in ["min", "max"]:
+                    if stat_key in stats[key] and isinstance(stats[key][stat_key], list):
+                        stats[key][stat_key] = np.array(stats[key][stat_key], dtype=np.float32)
+        self._stats = stats
+        logger.info("Normalization stats loaded from file.")
+
     def _build_agent(self) -> BCAgent:
         """
-        Construct BCAgent with the exact same config as training.
+        Construct BCAgent with config from file or defaults.
         """
-        # Observation shape spec for LIBERO
-        obs_shape = {
-            "pixels": (3, self.img_size, self.img_size),
-            "pixels_egocentric": (3, self.img_size, self.img_size),
-            "proprioceptive": (9,),  # joint_pos(7) + gripper_qpos(2)
-            "features": (100,),  # max_state_dim placeholder
-        }
+        # Get values from config or use defaults
+        suite_cfg = self.cfg.get("suite", {}) if self.cfg else {}
 
-        action_shape = (7,)  # LIBERO uses 7D actions
+        # Extract config values with defaults
+        pixel_keys = list(suite_cfg.get("pixel_keys", ["pixels", "pixels_egocentric"]))
+        proprio_key = suite_cfg.get("proprio_key", "proprioceptive")
+        feature_key = suite_cfg.get("feature_key", "features")
+        hidden_dim = suite_cfg.get("hidden_dim", 256)
+        history = suite_cfg.get("history", False)
+        history_len = suite_cfg.get("history_len", 1)
+        eval_history_len = suite_cfg.get("eval_history_len", 5)
+
+        # These might be in root config or have defaults
+        root_cfg = self.cfg if self.cfg else {}
+        encoder_type = root_cfg.get("encoder_type", "vggt")
+        policy_type = root_cfg.get("policy_type", "gpt")
+        policy_head = root_cfg.get("policy_head", "vqbet")
+        temporal_agg = root_cfg.get("temporal_agg", True)
+        use_language = root_cfg.get("use_language", True)
+        prompt = root_cfg.get("prompt", "text")
+        vggt_intermediate_layers = list(root_cfg.get("vggt_intermediate_layers", [4, 11, 17, 23]))
+
+        logger.info(f"Config - pixel_keys: {pixel_keys}")
+        logger.info(f"Config - proprio_key: {proprio_key}, feature_key: {feature_key}")
+        logger.info(f"Config - encoder_type: {encoder_type}, policy_type: {policy_type}, policy_head: {policy_head}")
+
+        # Observation shape spec
+        obs_shape = {}
+        for key in pixel_keys:
+            obs_shape[key] = (3, self.img_size, self.img_size)
+        obs_shape[proprio_key] = (self.proprio_dim,)
+        obs_shape[feature_key] = (100,)  # max_state_dim placeholder
+
+        action_shape = (self.action_dim,)
 
         agent = BCAgent(
             obs_shape=obs_shape,
             action_shape=action_shape,
             device=self.device,
             lr=1e-4,
-            hidden_dim=256,
+            hidden_dim=hidden_dim,
             stddev_schedule="0.1",
             stddev_clip=0.3,
             use_tb=False,
             augment=True,
             obs_type="pixels",
-            encoder_type="vggt",
-            policy_type="gpt",
-            policy_head="vqbet",
-            pixel_keys=["pixels", "pixels_egocentric"],
-            proprio_key="proprioceptive",
-            feature_key="features",
+            encoder_type=encoder_type,
+            policy_type=policy_type,
+            policy_head=policy_head,
+            pixel_keys=pixel_keys,
+            proprio_key=proprio_key,
+            feature_key=feature_key,
             use_proprio=True,
             train_encoder=True,
             norm=False,
-            history=False,
-            history_len=1,
-            eval_history_len=5,
+            history=history,
+            history_len=history_len,
+            eval_history_len=eval_history_len,
             separate_encoders=False,
-            temporal_agg=True,
+            temporal_agg=temporal_agg,
             max_episode_len=self.max_episode_len,
             num_queries=self.num_queries,
-            use_language=True,
-            prompt="text",
+            use_language=use_language,
+            prompt=prompt,
             film=True,
-            vggt_intermediate_layers=[4, 11, 17, 23],
+            vggt_intermediate_layers=vggt_intermediate_layers,
         )
 
         return agent
@@ -204,6 +394,11 @@ class BAKUPolicy(BasePolicy):
                 vqvae_payload = torch.load(f, map_location=self.device, weights_only=False)
             payload["vqvae"] = vqvae_payload
 
+        # Extract normalization stats if present
+        if "stats" in payload:
+            self._stats = payload["stats"]
+            logger.info("Normalization stats loaded from checkpoint.")
+
         # Load into agent
         self.agent.load_snapshot(payload, eval=True)
         logger.info("Checkpoint loaded successfully!")
@@ -212,15 +407,15 @@ class BAKUPolicy(BasePolicy):
         """
         Preprocess image from OpenPI format to BAKU format.
 
-        Input: (H, W, 3) uint8, typically 224x224
+        Input: (H, W, 3) uint8
         Output: (3, img_size, img_size) uint8
         """
-        # Resize if needed (224x224 -> 126x126)
+        # Resize if needed
         if img.shape[0] != self.img_size or img.shape[1] != self.img_size:
             img = cv2.resize(img, (self.img_size, self.img_size), interpolation=cv2.INTER_LINEAR)
 
         # Transpose from (H, W, C) to (C, H, W)
-        img = img.transpose(2, 0, 1)  # (3, H, W)
+        img = img.transpose(2, 0, 1)/255  # (3, H, W)
 
         return img
 
@@ -256,8 +451,7 @@ class BAKUPolicy(BasePolicy):
         transformed["pixels_egocentric"] = wrist_img
 
         # Process proprioceptive state
-        # Expected: [joint_pos(7), gripper_qpos(2)] = 9D
-        state = obs["observation/state"]  # (9,) float32
+        state = obs["observation/state"]
 
         # Convert to numpy array if it's a list
         if isinstance(state, list):
@@ -287,12 +481,12 @@ class BAKUPolicy(BasePolicy):
             obs: Dictionary with keys:
                 - "observation/image": (H, W, 3) uint8
                 - "observation/wrist_image": (H, W, 3) uint8
-                - "observation/state": (9,) float32 [joint_pos(7), gripper_qpos(2)]
+                - "observation/state": (proprio_dim,) float32
                 - "prompt": str task description
 
         Returns:
             Dictionary with:
-                - "actions": (num_steps, 7) action chunk
+                - "actions": (num_steps, action_dim) action chunk
         """
         # Transform observations
         transformed_obs = self._transform_observation(obs)
@@ -319,11 +513,28 @@ class BAKUPolicy(BasePolicy):
         if action.ndim == 1:
             action = action.reshape(1, -1)
 
+        # Debug: save images and actions
+        if self._debug_dir:
+            self._save_debug_step(obs, action)
+
         return {"actions": action}
+
+    def flush_debug(self):
+        """Flush any pending debug data (e.g. on connection close)."""
+        if self._debug_dir and self._debug_actions:
+            self._save_debug_actions()
 
     def reset(self) -> None:
         """Reset episode state."""
         logger.info("Resetting policy state")
+
+        # Save debug data from previous episode and start new episode dir
+        if self._debug_dir:
+            if self._debug_actions:
+                self._save_debug_actions()
+                self._episode_count += 1
+            self._init_episode_debug_dir()
+
         self._current_step = 0
         self._current_prompt = None
         self._prompt_embedding = None
@@ -427,8 +638,10 @@ class WebsocketPolicyServer:
 
             except websockets.ConnectionClosed:
                 logger.info(f"Connection from {websocket.remote_address} closed")
+                self._policy.flush_debug()
                 break
             except Exception as e:
+                self._policy.flush_debug()
                 logger.error(f"Error processing request: {e}", exc_info=True)
                 import traceback
                 await websocket.send(traceback.format_exc())
@@ -523,6 +736,12 @@ def parse_args():
         help="Path to model checkpoint (.pt file)"
     )
     parser.add_argument(
+        "--config",
+        type=str,
+        default=None,
+        help="Path to config file (.yaml) for loading model settings (e.g., cfgs/suite/libero_swap.yaml)"
+    )
+    parser.add_argument(
         "--vqvae",
         type=str,
         default=None,
@@ -547,10 +766,28 @@ def parse_args():
         help="Device to run model on (cuda/cpu)"
     )
     parser.add_argument(
+        "--stats",
+        type=str,
+        default=None,
+        help="Path to normalization stats JSON file (fallback if not in checkpoint)"
+    )
+    parser.add_argument(
         "--img-size",
         type=int,
-        default=126,
-        help="Image size for model input"
+        default=None,
+        help="Image size for model input (auto-detected from config if not specified)"
+    )
+    parser.add_argument(
+        "--proprio-dim",
+        type=int,
+        default=None,
+        help="Proprioceptive state dimension (auto-detected from suite if not specified)"
+    )
+    parser.add_argument(
+        "--action-dim",
+        type=int,
+        default=None,
+        help="Action dimension (auto-detected from suite if not specified)"
     )
     parser.add_argument(
         "--num-queries",
@@ -563,6 +800,17 @@ def parse_args():
         type=int,
         default=600,
         help="Maximum episode length (libero_10 needs up to 520)"
+    )
+    parser.add_argument(
+        "--debug-dir",
+        type=str,
+        default=None,
+        help="Directory to save debug visualizations (images and actions per step)"
+    )
+    parser.add_argument(
+        "--raw-action-chunk",
+        action="store_true",
+        help="Output raw action chunk (num_queries, action_dim) instead of temporally aggregated single action"
     )
     return parser.parse_args()
 
@@ -578,27 +826,60 @@ def main():
     if not checkpoint_path.exists():
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 
+    # Resolve config path if provided
+    config_path = None
+    if args.config:
+        config_path = Path(args.config)
+        if not config_path.is_absolute():
+            config_path = baku_path / config_path
+        if not config_path.exists():
+            raise FileNotFoundError(f"Config file not found: {config_path}")
+        config_path = str(config_path)
+
+    # Resolve stats path if provided
+    stats_path = None
+    if args.stats:
+        stats_path = Path(args.stats)
+        if not stats_path.is_absolute():
+            stats_path = baku_path / stats_path
+        if not stats_path.exists():
+            raise FileNotFoundError(f"Stats file not found: {stats_path}")
+        stats_path = str(stats_path)
+
     logger.info(f"Checkpoint: {checkpoint_path}")
+    logger.info(f"Config: {config_path}")
+    logger.info(f"Stats: {stats_path}")
     logger.info(f"Device: {args.device}")
-    logger.info(f"Image size: {args.img_size}")
     logger.info(f"Port: {args.port}")
 
     # Create policy
     policy = BAKUPolicy(
         checkpoint_path=str(checkpoint_path),
+        config_path=config_path,
         vqvae_path=args.vqvae,
+        stats_path=stats_path,
         device=args.device,
         img_size=args.img_size,
+        proprio_dim=args.proprio_dim,
+        action_dim=args.action_dim,
         num_queries=args.num_queries,
         max_episode_len=args.max_episode_len,
+        debug_dir=args.debug_dir,
     )
+
+    # Set raw action chunk mode
+    if args.raw_action_chunk:
+        policy.agent.use_raw_action_chunk = True
+        logger.info("Raw action chunk mode enabled: outputting (num_queries, action_dim) per step")
 
     # Create metadata
     metadata = {
         "model_name": "BAKU-VGGT-VQ-BET",
         "model_type": "vqbet",
-        "action_dim": 7,
-        "image_size": args.img_size,
+        "suite": policy.suite_name,
+        "action_dim": policy.action_dim,
+        "proprio_dim": policy.proprio_dim,
+        "image_size": policy.img_size,
         "num_queries": args.num_queries,
     }
 

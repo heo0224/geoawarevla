@@ -1,6 +1,6 @@
 bc_dataset:
   _target_: read_data.lerobot.BCDataset
-  path: /home/nas/hyeongjun/real-world/merged
+  path: /home/nas/hyeongjun/real-world_v2/merged_v3
   tasks: ${suite.task.tasks}
   num_demos_per_task: ${num_demos_per_task}
   obs_type: ${obs_type}
@@ -13,3 +13,6 @@ bc_dataset:
   pixel_keys: ${suite.pixel_keys}
   intermediate_goal_step: 50
   store_actions: true
+  action_rot_deg_to_rad: true
+  action_rot_indices: [3, 4, 5]
+  norm_clip_percentile: 1.0
