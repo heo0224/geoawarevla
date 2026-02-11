@@ -9,7 +9,7 @@ bc_dataset:
   prompt: ${prompt}
   temporal_agg: ${temporal_agg}
   num_queries: ${num_queries}
-  img_size: 252  # Must be multiple of 14 for VGGT patch embedding
+  img_size: 224  # Must be multiple of 14 for VGGT patch embedding
   pixel_keys: ${suite.pixel_keys}
   intermediate_goal_step: 50
   store_actions: true

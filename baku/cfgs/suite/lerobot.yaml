@@ -38,8 +38,8 @@ task_make_fn:
   frame_stack: ${suite.frame_stack}
   action_repeat: ${suite.action_repeat}
   seed: ${seed}
-  height: 252  # Must be multiple of 14 for VGGT
-  width: 252
+  height: 224  # Must be multiple of 14 for VGGT
+  width: 224
   max_episode_len: ???  # Set from dataset
   max_state_dim: ???    # Set from dataset
   pixel_keys: ${suite.pixel_keys}

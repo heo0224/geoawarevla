@@ -18,7 +18,7 @@ batch_size: 64
 
 # experiment
 obs_type: "pixels" # pixels, features
-num_demos_per_task: 50
+num_demos_per_task: 20
 encoder_type: 'vggt' # base, resnet, vggt
 policy_type: 'gpt' # mlp, gpt
 policy_head: vqbet # deterministic, gmm, bet, diffusion, vqbet
